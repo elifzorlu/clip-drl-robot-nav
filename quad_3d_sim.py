@@ -3,6 +3,7 @@ from gym_pybullet_drones.envs.HoverAviary import HoverAviary
 from gym_pybullet_drones.utils.enums import ActionType, ObservationType
 import numpy as np
 import pybullet as p
+from ekf import QuadEKF
 
 
 def euler_rate_matrix(phi, theta):
@@ -59,6 +60,7 @@ def thrusts_to_rpm(u1, u2, u3, u4, L, kf, km, low_rpm, high_rpm):
 def main():
   env = HoverAviary(gui=True, obs=ObservationType.KIN, act=ActionType.RPM)
   obs, _ = env.reset()
+  
   client_id = env.getPyBulletClient()
   p.configureDebugVisualizer(p.COV_ENABLE_GUI, 0, physicsClientId=client_id)
 
@@ -68,6 +70,12 @@ def main():
   ixx, iyy, izz = 1.4e-5, 1.4e-5, 2.2e-5
   low_rpm = float(np.min(env.action_space.low))
   high_rpm = float(np.max(env.action_space.high))
+
+  rng = np.random.default_rng(42)
+  meas_std = np.array([0.02, 0.02, 0.02, 0.05, 0.05, 0.05, 0.03, 0.03, 0.04])
+  ekf = QuadEKF(dt=dt, m=m, g=g, gyro_noise_std=0.015, rng=rng)
+  ekf.reset(obs[0, 0:9])
+  u1_prev = m * g
 
   target_pos = np.array([0.5, -0.3, 1.0])
   yaw_d = 0.0
@@ -81,6 +89,14 @@ def main():
 
   try:
     for step in range(960):
+      true_x, true_y, true_z = obs[0, 0:3]
+      _, _, _ = obs[0, 3:6]
+      _, _, _ = obs[0, 6:9]
+      p_rate, q_rate, r_rate = obs[0, 9:12]
+
+      noisy_meas = obs[0, 0:9] + rng.normal(0.0, meas_std)
+      ekf.predict(u1_prev, [p_rate, q_rate, r_rate], add_gyro_noise=True)
+      est = ekf.update(noisy_meas)
       x, y, z = obs[0, 0:3]
       phi, theta, psi = obs[0, 3:6]
       vx, vy, vz = obs[0, 6:9]
@@ -132,8 +148,12 @@ def main():
       )
       time.sleep(1.0 / 60.0)
 
+      u1_prev = float(u1)
+
       if terminated or truncated:
         obs, _ = env.reset()
+        ekf.reset(obs[0, 0:9])
+        u1_prev = m * g
         for pid in (pid_x, pid_y, pid_z, pid_phi, pid_theta, pid_psi):
           pid.reset()
   finally:
